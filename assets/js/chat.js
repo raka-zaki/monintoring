@@ -9,23 +9,31 @@ const CHAT_CLEANUP_INTERVAL = 24 * 60 * 60 * 1000;
 
 let chatCurrentLine = null;
 let chatCurrentRole = null;
-let chatUnsubscribe = null;
 let chatCleanupInterval = null;
-let chatHasInitialLoaded = false;
+
+// Listener per line (biar bisa denger 2 line sekaligus)
+const chatListeners = {};        // { A: unsubFn, B: unsubFn }
+const chatInitialLoaded = {};    // { A: false, B: false }
+const chatUnread = {};           // { A: 0, B: 0 }
+const chatMessagesCache = {};    // { A: [...], B: [...] }
 
 // ===== INIT =====
 function initChat(role, defaultLine) {
-  // Helper QC gak butuh chat
   if (role === 'helper-qc') return;
 
   chatCurrentRole = role;
 
   if (role === 'operator') {
     chatCurrentLine = defaultLine || 'A';
-    setupChatPanel(chatCurrentLine);
-    subscribeChat(chatCurrentLine);
+    setupChatPanel();
+    subscribeLineChat(chatCurrentLine);
+    chatUnread[chatCurrentLine] = 0;
   } else if (role === 'lab-qc') {
     setupChatTabs();
+    // Subscribe DUA line sekaligus
+    subscribeLineChat('A');
+    subscribeLineChat('B');
+    // Default buka tab A
     switchChatLine('A');
   }
 
@@ -35,7 +43,7 @@ function initChat(role, defaultLine) {
 }
 
 // ===== SETUP PANEL =====
-function setupChatPanel(lineKey) {
+function setupChatPanel() {
   const inputEl = document.getElementById('chatInput');
   const sendBtn = document.getElementById('chatSendBtn');
 
@@ -58,6 +66,7 @@ function setupChatTabs() {
   if (tabB) tabB.onclick = () => switchChatLine('B');
 }
 
+// ===== SWITCH TAB =====
 function switchChatLine(lineKey) {
   chatCurrentLine = lineKey;
 
@@ -65,39 +74,63 @@ function switchChatLine(lineKey) {
   const activeTab = document.getElementById(`chatTab${lineKey}`);
   if (activeTab) activeTab.classList.add('active');
 
-  if (chatUnsubscribe) {
-    chatUnsubscribe();
-    chatUnsubscribe = null;
-  }
+  // Reset badge line ini
+  chatUnread[lineKey] = 0;
+  updateChatBadge(lineKey);
 
-  chatHasInitialLoaded = false;
-  subscribeChat(lineKey);
-  setupChatPanel(lineKey);
+  // Render dari cache kalau ada (biar instan, gak nunggu snapshot)
+  if (chatMessagesCache[lineKey]) {
+    renderChatMessages(lineKey, chatMessagesCache[lineKey]);
+  } else {
+    const container = document.getElementById('chatMessages');
+    if (container) {
+      container.innerHTML = '<p class="chat-empty">Memuat chat...</p>';
+    }
+  }
 }
 
-// ===== SUBSCRIBE CHAT =====
-function subscribeChat(lineKey) {
+// ===== SUBSCRIBE PER LINE =====
+function subscribeLineChat(lineKey) {
+  // Kalau sudah subscribe, jangan dobel
+  if (chatListeners[lineKey]) return;
+
   const today = getTodayString();
 
-  chatUnsubscribe = db.collection(CHAT_COLLECTION)
+  chatListeners[lineKey] = db.collection(CHAT_COLLECTION)
     .where('line', '==', lineKey)
     .where('date', '==', today)
     .orderBy('createdAt', 'asc')
     .limit(CHAT_MAX_MESSAGES)
     .onSnapshot((snapshot) => {
       const messages = snapshot.docs.map((d) => d.data());
+      chatMessagesCache[lineKey] = messages;
 
-      if (chatHasInitialLoaded && messages.length > 0) {
+      const isFirstLoad = !chatInitialLoaded[lineKey];
+
+      if (!isFirstLoad && messages.length > 0) {
         const lastMsg = messages[messages.length - 1];
-        if (lastMsg.sender !== getSenderName() && !snapshot.metadata.hasPendingWrites) {
+        const isOwnMessage = lastMsg.sender === getSenderName();
+        const isPending = snapshot.metadata.hasPendingWrites;
+
+        if (!isOwnMessage && !isPending) {
           playChatBeep();
+
+          // Kalau line ini BUKAN yang sedang dibuka → tambah badge
+          if (chatCurrentLine !== lineKey) {
+            chatUnread[lineKey] = (chatUnread[lineKey] || 0) + 1;
+            updateChatBadge(lineKey);
+          }
         }
       }
 
-      renderChatMessages(lineKey, messages);
-      chatHasInitialLoaded = true;
+      // Render hanya kalau line ini yang aktif
+      if (chatCurrentLine === lineKey) {
+        renderChatMessages(lineKey, messages);
+      }
+
+      chatInitialLoaded[lineKey] = true;
     }, (err) => {
-      console.error('Gagal dengerin chat:', err);
+      console.error(`Gagal dengerin chat line ${lineKey}:`, err);
     });
 }
 
@@ -128,6 +161,27 @@ function renderChatMessages(lineKey, messages) {
   }).join('');
 
   container.scrollTop = container.scrollHeight;
+}
+
+// ===== BADGE =====
+function updateChatBadge(lineKey) {
+  const tab = document.getElementById(`chatTab${lineKey}`);
+  if (!tab) return;
+
+  let badge = tab.querySelector('.chat-badge');
+  const count = chatUnread[lineKey] || 0;
+
+  if (count <= 0) {
+    if (badge) badge.remove();
+    return;
+  }
+
+  if (!badge) {
+    badge = document.createElement('span');
+    badge.className = 'chat-badge';
+    tab.appendChild(badge);
+  }
+  badge.textContent = count > 99 ? '99+' : count;
 }
 
 // ===== SEND MESSAGE =====
